@@ -31,6 +31,11 @@ export struct RevenueBar {
     bar_height: int,
 }
 
+component FocusableLineEdit inherits LineEdit {
+    in property <int> focus_request: 0;
+    changed focus_request => { self.focus(); }
+}
+
 export component MainWindow inherits Window {
     init => {
         Palette.color-scheme = ColorScheme.dark;
@@ -58,6 +63,7 @@ export component MainWindow inherits Window {
     in-out property <string> payment_text: "";
     in-out property <string> transaction_discount_text: "0";
     in-out property <bool> checkout_busy: false;
+    in-out property <int> search_focus_request: 0;
     in-out property <string> receipt_text: "";
     in-out property <string> report_date: "";
     in-out property <string> transaction_count: "0";
@@ -86,6 +92,7 @@ export component MainWindow inherits Window {
     callback line_discount_changed(string, string);
     callback transaction_discount_changed(string);
     callback payment_changed(string);
+    callback quick_payment(string);
     callback checkout_requested(string, string);
     callback product_picked(string);
     callback save_product(string, string, string, string, string, string, string, string);
@@ -189,7 +196,8 @@ export component MainWindow inherits Window {
                         spacing: 12px;
                         HorizontalLayout {
                             spacing: 10px;
-                            LineEdit {
+                            FocusableLineEdit {
+                                focus_request: root.search_focus_request;
                                 placeholder-text: "Cari nama produk atau SKU...";
                                 text: root.search_text;
                                 edited => { root.search_text = self.text; root.search_changed(self.text); }
@@ -321,6 +329,7 @@ export component MainWindow inherits Window {
                             LineEdit {
                                 width: 130px;
                                 text: root.transaction_discount_text;
+                                enabled: !root.checkout_busy;
                                 edited => { root.transaction_discount_text = self.text; root.transaction_discount_changed(self.text); }
                             }
                         }
@@ -336,8 +345,18 @@ export component MainWindow inherits Window {
                                 width: 160px;
                                 text: root.payment_text;
                                 placeholder-text: "Masukkan rupiah";
+                                enabled: !root.checkout_busy;
                                 edited => { root.payment_text = self.text; root.payment_changed(self.text); }
                             }
+                        }
+                        HorizontalLayout {
+                            spacing: 5px;
+                            Text { text: "Nominal cepat"; color: #b6c4d8; font-size: 10px; vertical-alignment: center; }
+                            Button { text: "Pas"; enabled: !root.checkout_busy; clicked => root.quick_payment("exact"); }
+                            Button { text: "20 rb"; enabled: !root.checkout_busy; clicked => root.quick_payment("20000"); }
+                            Button { text: "50 rb"; enabled: !root.checkout_busy; clicked => root.quick_payment("50000"); }
+                            Button { text: "100 rb"; enabled: !root.checkout_busy; clicked => root.quick_payment("100000"); }
+                            Button { text: "200 rb"; enabled: !root.checkout_busy; clicked => root.quick_payment("200000"); }
                         }
                         HorizontalLayout {
                             Text { text: "Kembalian"; color: #c0cde0; font-size: 12px; }
@@ -345,7 +364,7 @@ export component MainWindow inherits Window {
                             Text { text: root.change_text; color: #59e0c2; font-size: 14px; font-weight: 750; }
                         }
                         Button {
-                            text: "Proses Transaksi ->";
+                            text: root.checkout_busy ? "Menyimpan transaksi..." : "Proses Transaksi ->";
                             primary: true;
                             enabled: !root.checkout_busy;
                             clicked => root.checkout_requested(root.payment_text, root.transaction_discount_text);

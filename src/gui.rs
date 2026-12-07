@@ -371,6 +371,9 @@ fn connect_callbacks(window: &MainWindow, state: &Rc<std::cell::RefCell<UiState>
     window.on_payment_changed(move |value| match parse_optional_nonnegative(&value) {
         Ok(payment) => {
             let mut state = state_ref.borrow_mut();
+            if state.sale_pending {
+                return;
+            }
             state.payment = payment;
             if let Some(window) = weak.upgrade() {
                 render_payment(&window, &state);
@@ -379,6 +382,30 @@ fn connect_callbacks(window: &MainWindow, state: &Rc<std::cell::RefCell<UiState>
         Err(error) => {
             if let Some(window) = weak.upgrade() {
                 set_status(&window, &error, true);
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    let state_ref = Rc::clone(state);
+    window.on_quick_payment(move |value| {
+        let mut state = state_ref.borrow_mut();
+        if state.sale_pending {
+            return;
+        }
+        let total = state.quote.as_ref().map(|quote| quote.total);
+        match quick_payment_value(&value, total) {
+            Ok(payment) => {
+                state.payment = payment;
+                if let Some(window) = weak.upgrade() {
+                    window.set_payment_text(payment.to_string().into());
+                    render_payment(&window, &state);
+                }
+            }
+            Err(error) => {
+                if let Some(window) = weak.upgrade() {
+                    set_status(&window, &error, true);
+                }
             }
         }
     });
@@ -403,6 +430,7 @@ fn connect_callbacks(window: &MainWindow, state: &Rc<std::cell::RefCell<UiState>
                 }
                 state.payment = paid;
                 state.transaction_discount = discount;
+                state.sale_pending = true;
                 let queued = state.send(Request::Sell {
                     lines: state.cart.clone(),
                     discount,
@@ -410,10 +438,11 @@ fn connect_callbacks(window: &MainWindow, state: &Rc<std::cell::RefCell<UiState>
                 });
                 if let Some(window) = weak.upgrade() {
                     if queued {
-                        state.sale_pending = true;
                         window.set_checkout_busy(true);
                         set_status(&window, "Menyimpan transaksi secara atomik...", false);
                     } else {
+                        state.sale_pending = false;
+                        window.set_checkout_busy(false);
                         set_status(&window, "Worker database tidak tersedia.", true);
                     }
                 }
@@ -592,9 +621,16 @@ fn handle_response(window: &MainWindow, state: &mut UiState, response: Response)
                 state.payment = 0;
                 window.set_transaction_discount_text("0".into());
                 window.set_payment_text("".into());
+                window.set_search_text("".into());
+                state.search.clear();
                 render_cart(window, state);
                 set_status(window, "Transaksi berhasil disimpan.", false);
                 state.request_products();
+                if window.get_page() == "cashier" {
+                    window.set_search_focus_request(
+                        window.get_search_focus_request().wrapping_add(1),
+                    );
+                }
             }
             Err(error) => {
                 state.sale_pending = false;
@@ -787,6 +823,14 @@ fn parse_optional_nonnegative(value: &str) -> std::result::Result<i64, String> {
     }
 }
 
+fn quick_payment_value(value: &str, total: Option<i64>) -> std::result::Result<i64, String> {
+    if value == "exact" {
+        total.ok_or_else(|| "Total transaksi belum tersedia.".to_owned())
+    } else {
+        parse_nonnegative(value)
+    }
+}
+
 fn build_product(
     sku: &str,
     name: &str,
@@ -842,5 +886,12 @@ mod tests {
     fn rupiah_parser_accepts_grouping_and_rejects_negative_values() {
         assert_eq!(parse_nonnegative("12.500"), Ok(12_500));
         assert!(parse_nonnegative("-1").is_err());
+    }
+
+    #[test]
+    fn quick_payment_uses_exact_total_or_common_denomination() {
+        assert_eq!(quick_payment_value("exact", Some(43_500)), Ok(43_500));
+        assert_eq!(quick_payment_value("50000", Some(43_500)), Ok(50_000));
+        assert!(quick_payment_value("exact", None).is_err());
     }
 }

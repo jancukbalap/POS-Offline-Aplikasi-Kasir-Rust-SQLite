@@ -1,11 +1,13 @@
 use chrono::Local;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use std::collections::HashSet;
 
 use crate::{
     PosError, Result,
     db::Database,
     inventory,
-    models::{SaleLine, SaleQuote, SaleReceipt},
+    models::{SaleLine, SaleOptions, SaleQuote, SaleReceipt},
+    movements,
 };
 
 fn checked_add(left: i64, right: i64) -> Result<i64> {
@@ -32,11 +34,18 @@ fn calculate_quote(
 
     let mut subtotal = 0_i64;
     let mut item_discount_total = 0_i64;
+    let mut skus = HashSet::with_capacity(lines.len());
     for line in lines {
         if line.quantity <= 0 || line.discount < 0 {
             return Err(PosError::InvalidInput(
                 "Jumlah harus lebih dari nol dan diskon tidak boleh negatif".into(),
             ));
+        }
+        if !skus.insert(line.sku.trim()) {
+            return Err(PosError::InvalidInput(format!(
+                "Produk {} tidak boleh muncul lebih dari satu kali dalam keranjang",
+                line.sku.trim()
+            )));
         }
         let product = inventory::get_active_by_sku_connection(conn, &line.sku)?
             .ok_or_else(|| PosError::ProductNotFound(line.sku.clone()))?;
@@ -84,35 +93,93 @@ pub fn create_sale(
     transaction_discount: i64,
     paid: i64,
 ) -> Result<SaleReceipt> {
+    create_sale_with_options(
+        db,
+        lines,
+        transaction_discount,
+        paid,
+        &SaleOptions::default(),
+    )
+}
+
+pub fn create_sale_with_options(
+    db: &mut Database,
+    lines: &[SaleLine],
+    transaction_discount: i64,
+    paid: i64,
+    options: &SaleOptions,
+) -> Result<SaleReceipt> {
     let tx = db
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     // Harga, diskon, dan stok diperiksa ulang di dalam transaksi database.
     let quote = calculate_quote(&tx, lines, transaction_discount)?;
-    if paid < quote.total {
+    if paid < 0 {
+        return Err(PosError::InvalidInput(
+            "Nominal pembayaran tidak boleh negatif".into(),
+        ));
+    }
+    if !matches!(
+        options.payment_method.as_str(),
+        "cash" | "credit" | "partial"
+    ) {
+        return Err(PosError::InvalidInput(
+            "Metode pembayaran tidak dikenal".into(),
+        ));
+    }
+    let amount_due = quote.total.saturating_sub(paid).max(0);
+    if amount_due > 0 && options.customer_id.is_none() {
         return Err(PosError::InvalidInput(format!(
-            "Pembayaran {} kurang dari total {}",
-            paid, quote.total
+            "Pembayaran kurang {} dari total; pilih pelanggan untuk mencatat kasbon",
+            amount_due
         )));
     }
-    let change = paid
-        .checked_sub(quote.total)
-        .ok_or(PosError::MoneyOverflow)?;
+    if options.payment_method == "cash" && amount_due > 0 {
+        return Err(PosError::InvalidInput(
+            "Pembayaran tunai harus mencukupi total transaksi".into(),
+        ));
+    }
+    if let Some(customer_id) = options.customer_id {
+        let balance: Option<i64> = tx
+            .query_row(
+                "SELECT balance_due FROM customers WHERE id=?1",
+                [customer_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let balance = balance.ok_or_else(|| {
+            PosError::InvalidInput(format!("Pelanggan ID {customer_id} tidak ditemukan"))
+        })?;
+        let new_balance = balance
+            .checked_add(amount_due)
+            .ok_or(PosError::MoneyOverflow)?;
+        tx.execute(
+            "UPDATE customers SET balance_due=?1 WHERE id=?2",
+            params![new_balance, customer_id],
+        )?;
+    }
+    let recorded_paid = paid.max(quote.total);
+    let change = paid.saturating_sub(quote.total);
     let created_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
     tx.execute(
         "INSERT INTO \"transactions\"
-            (invoice, created_at, subtotal, item_discount, transaction_discount, total, paid, change)
-         VALUES ('', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (invoice, created_at, subtotal, item_discount, transaction_discount, total,
+             paid, change, customer_id, amount_tendered, amount_due, payment_method)
+         VALUES ('', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             created_at,
             quote.subtotal,
             quote.item_discount,
             quote.transaction_discount,
             quote.total,
+            recorded_paid,
+            recorded_paid - quote.total,
+            options.customer_id,
             paid,
-            change
+            amount_due,
+            options.payment_method
         ],
     )?;
     let transaction_id = tx.last_insert_rowid();
@@ -149,6 +216,15 @@ pub fn create_sale(
                 requested: line.quantity,
             });
         }
+        movements::record(
+            &tx,
+            product.id,
+            "sale",
+            -line.quantity,
+            product.stock,
+            product.stock - line.quantity,
+            &format!("Penjualan nota {invoice}"),
+        )?;
         let line_subtotal = checked_mul(product.sell_price, line.quantity)?;
         let line_total = line_subtotal
             .checked_sub(line.discount)
@@ -178,5 +254,54 @@ pub fn create_sale(
         quote,
         paid,
         change,
+        amount_due,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{inventory::add_product, models::NewProduct};
+
+    #[test]
+    fn duplicate_sku_lines_are_rejected_without_changing_stock() {
+        let mut db = Database::in_memory().expect("database should initialize");
+        add_product(
+            &db,
+            &NewProduct {
+                sku: "DUP-1".into(),
+                name: "Produk Duplikat".into(),
+                category: "Tes".into(),
+                buy_price: 400,
+                sell_price: 1_000,
+                stock: 5,
+                min_stock: 0,
+            },
+        )
+        .expect("product should be inserted");
+
+        let result = create_sale(
+            &mut db,
+            &[
+                SaleLine {
+                    sku: "DUP-1".into(),
+                    quantity: 1,
+                    discount: 0,
+                },
+                SaleLine {
+                    sku: " DUP-1 ".into(),
+                    quantity: 1,
+                    discount: 0,
+                },
+            ],
+            0,
+            2_000,
+        );
+
+        assert!(matches!(result, Err(PosError::InvalidInput(_))));
+        let product = inventory::get_active_by_sku(&db, "DUP-1")
+            .expect("product query")
+            .expect("product exists");
+        assert_eq!(product.stock, 5);
+    }
 }

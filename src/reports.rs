@@ -12,7 +12,10 @@ use crate::{
 
 pub fn transactions_for_date(db: &Database, date: &str) -> Result<Vec<TransactionSummary>> {
     let mut statement = db.conn.prepare(
-        "SELECT invoice, created_at, total, paid, change
+        "SELECT invoice, created_at,
+                total-COALESCE((SELECT SUM(sr.amount) FROM sales_returns sr
+                                WHERE sr.transaction_id=\"transactions\".id), 0),
+                amount_tendered, change
          FROM \"transactions\" WHERE substr(created_at, 1, 10)=?1
          ORDER BY created_at, id",
     )?;
@@ -29,23 +32,37 @@ pub fn transactions_for_date(db: &Database, date: &str) -> Result<Vec<Transactio
 }
 
 pub fn daily_report(db: &Database, date: &str) -> Result<DailyReport> {
-    let (transaction_count, revenue): (i64, i64) = db.conn.query_row(
+    let (transaction_count, sale_revenue): (i64, i64) = db.conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(total), 0)
          FROM \"transactions\" WHERE substr(created_at, 1, 10)=?1",
         params![date],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let gross_profit = db.conn.query_row(
-        "SELECT COALESCE(SUM(tx.total), 0) - COALESCE(SUM(costs.amount), 0)
-         FROM \"transactions\" AS tx
-         LEFT JOIN (
-             SELECT transaction_id, SUM(buy_price * quantity) AS amount
-             FROM transaction_items GROUP BY transaction_id
-         ) AS costs ON costs.transaction_id=tx.id
+    let return_revenue: i64 = db.conn.query_row(
+        "SELECT COALESCE(SUM(amount), 0) FROM sales_returns
+         WHERE substr(created_at, 1, 10)=?1",
+        params![date],
+        |row| row.get(0),
+    )?;
+    let revenue = sale_revenue - return_revenue;
+    let sale_cost: i64 = db.conn.query_row(
+        "SELECT COALESCE(SUM(ti.buy_price * ti.quantity), 0)
+         FROM transaction_items ti
+         JOIN \"transactions\" tx ON tx.id=ti.transaction_id
          WHERE substr(tx.created_at, 1, 10)=?1",
         params![date],
         |row| row.get(0),
     )?;
+    let returned_cost: i64 = db.conn.query_row(
+        "SELECT COALESCE(SUM(ti.buy_price * sri.quantity), 0)
+         FROM sales_return_items sri
+         JOIN sales_returns sr ON sr.id=sri.return_id
+         JOIN transaction_items ti ON ti.id=sri.transaction_item_id
+         WHERE substr(sr.created_at, 1, 10)=?1",
+        params![date],
+        |row| row.get(0),
+    )?;
+    let gross_profit = sale_revenue - sale_cost - return_revenue + returned_cost;
     Ok(DailyReport {
         date: date.to_owned(),
         transaction_count,
@@ -87,7 +104,21 @@ pub fn daily_revenue_history(
     let rows = statement.query_map(params![start_text, after_end_text], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
-    let totals = rows.collect::<std::result::Result<HashMap<_, _>, _>>()?;
+    let mut totals = rows.collect::<std::result::Result<HashMap<_, _>, _>>()?;
+    let mut return_statement = db.conn.prepare(
+        "SELECT substr(created_at, 1, 10), COALESCE(SUM(amount), 0)
+         FROM sales_returns
+         WHERE created_at >= ?1 AND created_at < ?2
+         GROUP BY substr(created_at, 1, 10)",
+    )?;
+    let returns = return_statement.query_map(params![start_text, after_end_text], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    for row in returns {
+        let (date, amount) = row?;
+        let day_total = totals.entry(date).or_insert(0);
+        *day_total -= amount;
+    }
 
     (0..days)
         .map(|offset| {

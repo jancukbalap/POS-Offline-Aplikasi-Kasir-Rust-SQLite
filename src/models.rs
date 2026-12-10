@@ -44,6 +44,7 @@ pub struct SaleReceipt {
     pub quote: SaleQuote,
     pub paid: i64,
     pub change: i64,
+    pub amount_due: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -68,4 +69,76 @@ pub struct DailyReport {
 pub struct DailyRevenue {
     pub date: String,
     pub revenue: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReturnLine {
+    pub transaction_item_id: i64,
+    pub quantity: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReturnReceipt {
+    pub invoice: String,
+    pub returned_at: String,
+    pub amount: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Customer {
+    pub id: i64,
+    pub name: String,
+    pub phone: String,
+    pub notes: String,
+    pub balance_due: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StockMovement {
+    pub id: i64,
+    pub sku: String,
+    pub product_name: String,
+    pub movement_type: String,
+    pub delta_qty: i64,
+    pub stock_before: i64,
+    pub stock_after: i64,
+    pub note: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransactionItem {
+    pub id: i64,
+    pub sku: String,
+    pub name: String,
+    pub quantity: i64,
+    pub returned_quantity: i64,
+    pub unit_price: i64,
+    pub line_total: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiptDetails {
+    pub invoice: String,
+    pub created_at: String,
+    pub items: Vec<TransactionItem>,
+    pub quote: SaleQuote,
+    pub paid: i64,
+    pub change: i64,
+    pub amount_due: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SaleOptions {
+    pub customer_id: Option<i64>,
+    pub payment_method: String,
+}
+
+impl Default for SaleOptions {
+    fn default() -> Self {
+        Self {
+            customer_id: None,
+            payment_method: "cash".to_owned(),
+        }
+    }
 }

@@ -6,7 +6,9 @@ build = "build.rs"
 
 [dependencies]
 chrono = { version = "0.4", features = ["clock"] }
+arboard = { version = "3.7", optional = true }
 rusqlite = { version = "0.38", features = ["bundled", "backup"] }
+sha2 = "0.10"
 slint = { version = "1", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-software"], optional = true }
 thiserror = "2"
 
@@ -15,7 +17,7 @@ slint-build = "1"
 
 [features]
 default = ["gui"]
-gui = ["dep:slint"]
+gui = ["dep:slint", "dep:arboard"]
 cli = []
 
 [[bin]]

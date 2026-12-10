@@ -31,6 +31,23 @@ export struct RevenueBar {
     bar_height: int,
 }
 
+export struct CustomerRow {
+    id: string,
+    name: string,
+    phone: string,
+    balance_due: string,
+}
+
+export struct MovementRow {
+    sku: string,
+    movement_type: string,
+    delta_qty: string,
+    stock_before: string,
+    stock_after: string,
+    note: string,
+    created_at: string,
+}
+
 component FocusableLineEdit inherits LineEdit {
     in property <int> focus_request: 0;
     changed focus_request => { self.focus(); }
@@ -55,6 +72,11 @@ export component MainWindow inherits Window {
     in-out property <[CartRow]> cart_rows;
     in-out property <[TransactionRow]> transaction_rows;
     in-out property <[RevenueBar]> revenue_bars;
+    in-out property <[string]> hold_labels;
+    in-out property <int> active_hold: 0;
+    in-out property <string> hold_label: "Keranjang 1";
+    in-out property <[CustomerRow]> customer_rows;
+    in-out property <[MovementRow]> movement_rows;
     in-out property <[ProductRow]> low_stock_rows;
     in-out property <string> subtotal_text: "Rp0";
     in-out property <string> discount_text: "Rp0";
@@ -82,6 +104,32 @@ export component MainWindow inherits Window {
     in-out property <string> backup_folder: "backups";
     in-out property <string> confirm_sku: "";
     in-out property <string> confirm_backup_folder: "";
+    in-out property <string> confirm_restore_path: "";
+    in-out property <string> restore_path: "";
+    in-out property <string> checkout_customer_id: "";
+    in-out property <string> checkout_payment_method: "cash";
+    in-out property <string> last_invoice: "";
+    in-out property <bool> receipt_ready: false;
+    in-out property <string> receipt_save_path: "struk.txt";
+    in-out property <string> stock_change_text: "";
+    in-out property <string> stock_movement_type: "restock";
+    in-out property <string> stock_movement_note: "";
+    in-out property <string> new_customer_name: "";
+    in-out property <string> new_customer_phone: "";
+    in-out property <string> new_customer_notes: "";
+    in-out property <string> payment_customer_id: "";
+    in-out property <string> customer_payment_amount: "";
+    in-out property <string> customer_payment_note: "";
+    in-out property <string> return_invoice: "";
+    in-out property <string> return_sku: "";
+    in-out property <string> return_quantity: "";
+    in-out property <string> return_note: "";
+    in-out property <string> returnable_items: "";
+    in-out property <string> transaction_export_path: "transaksi.csv";
+    in-out property <string> stock_export_path: "stok.csv";
+    in-out property <bool> pin_dialog_open: false;
+    in-out property <string> pin_action_text: "";
+    in-out property <string> pin_text: "";
 
     callback navigate(string);
     callback search_changed(string);
@@ -93,15 +141,30 @@ export component MainWindow inherits Window {
     callback transaction_discount_changed(string);
     callback payment_changed(string);
     callback quick_payment(string);
-    callback checkout_requested(string, string);
+    callback checkout_requested(string, string, string, string);
+    callback hold_label_changed(string);
+    callback hold_switched(int);
     callback product_picked(string);
     callback save_product(string, string, string, string, string, string, string, string);
     callback stock_adjusted(string, int);
+    callback stock_adjustment_requested(string, string, string);
     callback deactivate_requested(string);
     callback deactivate_confirmed(string);
     callback report_requested(string);
     callback backup_requested(string);
     callback backup_confirmed(string);
+    callback restore_requested(string);
+    callback restore_confirmed(string);
+    callback return_requested(string, string, string, string);
+    callback transaction_selected(string);
+    callback customer_created(string, string, string);
+    callback customer_payment_requested(string, string, string);
+    callback export_requested(string, string);
+    callback receipt_save_requested(string);
+    callback receipt_copy_requested();
+    callback pin_save_requested(string);
+    callback pin_submitted(string);
+    callback pin_cancelled();
 
     function money_label() -> string {
         return "IDR Rupiah";
@@ -153,6 +216,11 @@ export component MainWindow inherits Window {
                     primary: root.page == "reports";
                     clicked => { root.page = "reports"; root.navigate("reports"); }
                 }
+                Button {
+                    text: "Pelanggan";
+                    primary: root.page == "customers";
+                    clicked => { root.page = "customers"; root.navigate("customers"); }
+                }
                 Rectangle { horizontal-stretch: 1; }
                 Text { text: root.money_label(); color: #9cacc1; font-size: 12px; vertical-alignment: center; }
             }
@@ -182,6 +250,7 @@ export component MainWindow inherits Window {
                         vertical-alignment: center;
                     }
                 }
+
             }
             HorizontalLayout {
                 spacing: 16px;
@@ -271,6 +340,20 @@ export component MainWindow inherits Window {
                             Rectangle { horizontal-stretch: 1; }
                             Text { text: "Qty / Diskon per baris"; color: #b6c4d8; font-size: 10px; vertical-alignment: center; }
                         }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            LineEdit {
+                                width: 120px;
+                                text: root.hold_label;
+                                placeholder-text: "Label keranjang";
+                                edited => { root.hold_label = self.text; root.hold_label_changed(self.text); }
+                            }
+                            Button { text: root.hold_labels[0]; primary: root.active_hold == 0; clicked => root.hold_switched(0); }
+                            Button { text: root.hold_labels[1]; primary: root.active_hold == 1; clicked => root.hold_switched(1); }
+                            Button { text: root.hold_labels[2]; primary: root.active_hold == 2; clicked => root.hold_switched(2); }
+                            Button { text: root.hold_labels[3]; primary: root.active_hold == 3; clicked => root.hold_switched(3); }
+                            Button { text: root.hold_labels[4]; primary: root.active_hold == 4; clicked => root.hold_switched(4); }
+                        }
                         Rectangle { height: 1px; background: #40516d; }
                         ScrollView {
                             content-width: self.width;
@@ -350,6 +433,21 @@ export component MainWindow inherits Window {
                             }
                         }
                         HorizontalLayout {
+                            Text { text: "Pelanggan ID"; color: #c0cde0; font-size: 11px; vertical-alignment: center; }
+                            LineEdit {
+                                width: 75px;
+                                text: root.checkout_customer_id;
+                                placeholder-text: "opsional";
+                                edited => { root.checkout_customer_id = self.text; }
+                            }
+                            Text { text: "cash / partial / credit"; color: #c0cde0; font-size: 10px; vertical-alignment: center; }
+                            LineEdit {
+                                width: 85px;
+                                text: root.checkout_payment_method;
+                                edited => { root.checkout_payment_method = self.text; }
+                            }
+                        }
+                        HorizontalLayout {
                             spacing: 5px;
                             Text { text: "Nominal cepat"; color: #b6c4d8; font-size: 10px; vertical-alignment: center; }
                             Button { text: "Pas"; enabled: !root.checkout_busy; clicked => root.quick_payment("exact"); }
@@ -367,9 +465,26 @@ export component MainWindow inherits Window {
                             text: root.checkout_busy ? "Menyimpan transaksi..." : "Proses Transaksi ->";
                             primary: true;
                             enabled: !root.checkout_busy;
-                            clicked => root.checkout_requested(root.payment_text, root.transaction_discount_text);
+                            clicked => root.checkout_requested(root.payment_text, root.transaction_discount_text, root.checkout_customer_id, root.checkout_payment_method);
                         }
                         Text { text: root.receipt_text; color: #75e7cd; font-size: 11px; font-weight: 650; wrap: word-wrap; }
+                        HorizontalLayout {
+                            LineEdit {
+                                text: root.receipt_save_path;
+                                placeholder-text: "Lokasi file .txt";
+                                edited => { root.receipt_save_path = self.text; }
+                            }
+                            Button {
+                                text: "Simpan struk";
+                                enabled: root.last_invoice != "";
+                                clicked => root.receipt_save_requested(root.receipt_save_path);
+                            }
+                            Button {
+                                text: "Salin";
+                                enabled: root.last_invoice != "" && root.receipt_ready;
+                                clicked => root.receipt_copy_requested();
+                            }
+                        }
                     }
                 }
             }
@@ -466,6 +581,52 @@ export component MainWindow inherits Window {
                                 root.edit_min_stock = "";
                             }
                         }
+                        Rectangle { height: 1px; background: #40516d; }
+                        Text { text: "Penyesuaian stok (mutasi tercatat)"; color: #b6c4d8; font-size: 11px; font-weight: 700; }
+                        HorizontalLayout {
+                            LineEdit {
+                                text: root.stock_change_text;
+                                placeholder-text: "Perubahan +/-";
+                                edited => { root.stock_change_text = self.text; }
+                            }
+                            LineEdit {
+                                text: root.stock_movement_type;
+                                placeholder-text: "restock / adjustment / damaged";
+                                edited => { root.stock_movement_type = self.text; }
+                            }
+                        }
+                        LineEdit {
+                            text: root.stock_movement_note;
+                            placeholder-text: "Catatan mutasi";
+                            edited => { root.stock_movement_note = self.text; }
+                        }
+                        Button {
+                            text: "Terapkan stok";
+                            clicked => root.stock_adjustment_requested(root.stock_change_text, root.stock_movement_type, root.stock_movement_note);
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 138px;
+                background: #17243b;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: #334762;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 5px;
+                    Text { text: "Mutasi stok terbaru"; color: #f3f7fc; font-size: 13px; font-weight: 750; }
+                    ScrollView {
+                        content-width: self.width;
+                        VerticalLayout {
+                            spacing: 3px;
+                            for movement in movement_rows: Text {
+                                text: movement.created_at + " | " + movement.sku + " | " + movement.movement_type + " " + movement.delta_qty + " | " + movement.stock_before + " => " + movement.stock_after + " | " + movement.note;
+                                color: #c0cde0;
+                                font-size: 10px;
+                            }
+                        }
                     }
                 }
             }
@@ -492,6 +653,35 @@ export component MainWindow inherits Window {
                     edited => { root.backup_folder = self.text; }
                 }
                 Button { text: "Backup database"; primary: true; clicked => root.backup_requested(root.backup_folder); }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    text: root.transaction_export_path;
+                    placeholder-text: "Lokasi transaksi .csv";
+                    edited => { root.transaction_export_path = self.text; }
+                }
+                Button { text: "Ekspor transaksi CSV"; clicked => root.export_requested("transactions", root.transaction_export_path); }
+                LineEdit {
+                    text: root.stock_export_path;
+                    placeholder-text: "Lokasi stok .csv";
+                    edited => { root.stock_export_path = self.text; }
+                }
+                Button { text: "Ekspor stok CSV"; clicked => root.export_requested("stock", root.stock_export_path); }
+                LineEdit {
+                    width: 130px;
+                    text: root.pin_text;
+                    placeholder-text: "PIN baru";
+                    edited => { root.pin_text = self.text; }
+                }
+                Button { text: "Atur PIN"; clicked => root.pin_save_requested(root.pin_text); }
+                LineEdit {
+                    width: 190px;
+                    text: root.restore_path;
+                    placeholder-text: "File backup SQLite";
+                    edited => { root.restore_path = self.text; }
+                }
+                Button { text: "Pulihkan"; clicked => root.restore_requested(root.restore_path); }
             }
             HorizontalLayout {
                 spacing: 12px;
@@ -613,6 +803,7 @@ export component MainWindow inherits Window {
                                         Rectangle { horizontal-stretch: 1; }
                                         Text { text: transaction.time; color: #c0cde0; font-size: 10px; vertical-alignment: center; }
                                         Text { text: transaction.total; color: #59e0c2; font-size: 12px; font-weight: 800; vertical-alignment: center; }
+                                        Button { text: "Pilih nota"; clicked => { root.return_invoice = transaction.invoice; root.transaction_selected(transaction.invoice); } }
                                     }
                                 }
                             }
@@ -652,6 +843,87 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+            Rectangle {
+                height: 94px;
+                background: #302719;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: #775222;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 7px;
+                        Text { text: "Retur nota"; color: #fff0d1; font-size: 13px; font-weight: 750; vertical-alignment: center; }
+                        LineEdit { text: root.return_invoice; placeholder-text: "Nomor nota"; edited => { root.return_invoice = self.text; } }
+                        LineEdit { text: root.return_sku; placeholder-text: "SKU"; edited => { root.return_sku = self.text; } }
+                        LineEdit { width: 70px; text: root.return_quantity; placeholder-text: "Qty"; edited => { root.return_quantity = self.text; } }
+                        LineEdit { text: root.return_note; placeholder-text: "Alasan retur"; edited => { root.return_note = self.text; } }
+                        Button {
+                            text: "Proses retur";
+                            primary: true;
+                            clicked => root.return_requested(root.return_invoice, root.return_sku, root.return_quantity, root.return_note);
+                        }
+                    }
+                    Text { text: root.returnable_items; color: #e3c18b; font-size: 10px; vertical-alignment: center; }
+                }
+            }
+        }
+
+        if page == "customers": VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+            Text { text: "Pelanggan & Kasbon"; color: #f3f7fc; font-size: 25px; font-weight: 750; }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit { text: root.new_customer_name; placeholder-text: "Nama pelanggan"; edited => { root.new_customer_name = self.text; } }
+                LineEdit { text: root.new_customer_phone; placeholder-text: "Nomor telepon"; edited => { root.new_customer_phone = self.text; } }
+                LineEdit { text: root.new_customer_notes; placeholder-text: "Catatan"; edited => { root.new_customer_notes = self.text; } }
+                Button {
+                    text: "Tambah pelanggan";
+                    primary: true;
+                    clicked => root.customer_created(root.new_customer_name, root.new_customer_phone, root.new_customer_notes);
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit { width: 120px; text: root.payment_customer_id; placeholder-text: "ID pelanggan"; edited => { root.payment_customer_id = self.text; } }
+                LineEdit { width: 160px; text: root.customer_payment_amount; placeholder-text: "Nominal pembayaran"; edited => { root.customer_payment_amount = self.text; } }
+                LineEdit { text: root.customer_payment_note; placeholder-text: "Catatan pembayaran"; edited => { root.customer_payment_note = self.text; } }
+                Button {
+                    text: "Catat pembayaran kasbon";
+                    primary: true;
+                    clicked => root.customer_payment_requested(root.payment_customer_id, root.customer_payment_amount, root.customer_payment_note);
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                background: #17243b;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: #334762;
+                ScrollView {
+                    content-width: self.width;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 5px;
+                        for customer in customer_rows: Rectangle {
+                            height: 54px;
+                            background: #243650;
+                            border-radius: 8px;
+                            HorizontalLayout {
+                                padding: 10px;
+                                spacing: 15px;
+                                Text { text: "ID " + customer.id; color: #c0cde0; vertical-alignment: center; }
+                                Text { text: customer.name; color: #f2f6fc; font-weight: 700; vertical-alignment: center; }
+                                Text { text: customer.phone; color: #c0cde0; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text { text: "Kasbon " + customer.balance_due; color: #ffd17a; font-weight: 750; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         Rectangle {
@@ -670,7 +942,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.confirm_sku != "" || root.confirm_backup_folder != "": Rectangle {
+    if root.confirm_sku != "" || root.confirm_backup_folder != "" || root.confirm_restore_path != "": Rectangle {
         background: #990d1728;
         VerticalLayout {
             alignment: center;
@@ -684,16 +956,21 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 22px;
                     spacing: 12px;
-                    Text { text: root.confirm_sku != "" ? "Nonaktifkan produk ini?" : "Konfirmasi lokasi backup"; color: #f3f7fc; font-size: 18px; font-weight: 750; }
                     Text {
-                        text: root.confirm_sku != "" ? "Produk " + root.confirm_sku + " tidak akan muncul di kasir." : "Database akan disalin ke folder " + root.confirm_backup_folder;
+                        text: root.confirm_sku != "" ? "Nonaktifkan produk ini?" : root.confirm_restore_path != "" ? "Konfirmasi pemulihan database" : "Konfirmasi lokasi backup";
+                        color: #f3f7fc;
+                        font-size: 18px;
+                        font-weight: 750;
+                    }
+                    Text {
+                        text: root.confirm_sku != "" ? "Produk " + root.confirm_sku + " tidak akan muncul di kasir." : root.confirm_restore_path != "" ? "Data aktif akan diganti dari file " + root.confirm_restore_path : "Database akan disalin ke folder " + root.confirm_backup_folder;
                         color: #c0cde0;
                         font-size: 12px;
                         wrap: word-wrap;
                     }
                     Rectangle { vertical-stretch: 1; }
                     HorizontalLayout {
-                        Button { text: "Batal"; clicked => { root.confirm_sku = ""; root.confirm_backup_folder = ""; } }
+                        Button { text: "Batal"; clicked => { root.confirm_sku = ""; root.confirm_backup_folder = ""; root.confirm_restore_path = ""; } }
                         Rectangle { horizontal-stretch: 1; }
                         Button {
                             text: "Konfirmasi";
@@ -702,12 +979,47 @@ export component MainWindow inherits Window {
                                 if (root.confirm_sku != "") {
                                     root.deactivate_confirmed(root.confirm_sku);
                                     root.confirm_sku = "";
+                                } else if (root.confirm_restore_path != "") {
+                                    root.restore_confirmed(root.confirm_restore_path);
+                                    root.confirm_restore_path = "";
                                 } else {
                                     root.backup_confirmed(root.confirm_backup_folder);
                                     root.confirm_backup_folder = "";
                                 }
                             }
+
                         }
+                    }
+                }
+            }
+        }
+    }
+    if root.pin_dialog_open: Rectangle {
+        background: #990d1728;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 430px;
+                height: 220px;
+                border-radius: 16px;
+                background: #17243b;
+                border-width: 1px;
+                border-color: #3a506e;
+                VerticalLayout {
+                    padding: 22px;
+                    spacing: 12px;
+                    Text { text: "Aksi dilindungi PIN"; color: #f3f7fc; font-size: 18px; font-weight: 750; }
+                    Text { text: root.pin_action_text; color: #c0cde0; font-size: 12px; wrap: word-wrap; }
+                    LineEdit {
+                        text: root.pin_text;
+                        placeholder-text: "PIN (kosong bila belum diatur)";
+                        edited => { root.pin_text = self.text; }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        Button { text: "Batal"; clicked => root.pin_cancelled(); }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: "Lanjutkan"; primary: true; clicked => root.pin_submitted(root.pin_text); }
                     }
                 }
             }

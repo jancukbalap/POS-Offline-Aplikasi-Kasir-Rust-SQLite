@@ -39,6 +39,28 @@ impl Database {
                 active      INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
             );
             CREATE INDEX IF NOT EXISTS idx_products_name ON products(name);
+            CREATE TABLE IF NOT EXISTS stock_movements (
+                id           INTEGER PRIMARY KEY,
+                product_id   INTEGER NOT NULL REFERENCES products(id),
+                movement_type TEXT NOT NULL CHECK (
+                    movement_type IN ('sale', 'restock', 'return', 'adjustment', 'damaged')
+                ),
+                delta_qty    INTEGER NOT NULL CHECK (delta_qty != 0),
+                stock_before INTEGER NOT NULL CHECK (stock_before >= 0),
+                stock_after  INTEGER NOT NULL CHECK (stock_after >= 0),
+                note         TEXT NOT NULL DEFAULT '',
+                created_at   TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_stock_movements_created
+                ON stock_movements(created_at);
+            CREATE TABLE IF NOT EXISTS customers (
+                id          INTEGER PRIMARY KEY,
+                name        TEXT NOT NULL,
+                phone       TEXT NOT NULL DEFAULT '',
+                notes       TEXT NOT NULL DEFAULT '',
+                balance_due INTEGER NOT NULL DEFAULT 0 CHECK (balance_due >= 0)
+            );
+            CREATE INDEX IF NOT EXISTS idx_customers_name ON customers(name);
             CREATE TABLE IF NOT EXISTS \"transactions\" (
                 id                    INTEGER PRIMARY KEY,
                 invoice               TEXT NOT NULL UNIQUE,
@@ -48,7 +70,11 @@ impl Database {
                 transaction_discount INTEGER NOT NULL CHECK (transaction_discount >= 0),
                 total                 INTEGER NOT NULL CHECK (total >= 0),
                 paid                  INTEGER NOT NULL CHECK (paid >= total),
-                change                INTEGER NOT NULL CHECK (change = paid - total)
+                change                INTEGER NOT NULL CHECK (change = paid - total),
+                customer_id           INTEGER REFERENCES customers(id),
+                amount_tendered       INTEGER NOT NULL DEFAULT 0 CHECK (amount_tendered >= 0),
+                amount_due            INTEGER NOT NULL DEFAULT 0 CHECK (amount_due >= 0),
+                payment_method        TEXT NOT NULL DEFAULT 'cash'
             );
             CREATE INDEX IF NOT EXISTS idx_transactions_created_at
                 ON \"transactions\"(created_at);
@@ -61,11 +87,43 @@ impl Database {
                 unit_price     INTEGER NOT NULL CHECK (unit_price >= 0),
                 buy_price      INTEGER NOT NULL DEFAULT 0 CHECK (buy_price >= 0),
                 quantity       INTEGER NOT NULL CHECK (quantity > 0),
+                returned_quantity INTEGER NOT NULL DEFAULT 0 CHECK (
+                    returned_quantity >= 0 AND returned_quantity <= quantity
+                ),
                 discount       INTEGER NOT NULL CHECK (discount >= 0),
                 line_total     INTEGER NOT NULL CHECK (line_total >= 0)
             );
             CREATE INDEX IF NOT EXISTS idx_transaction_items_transaction
-                ON transaction_items(transaction_id);",
+                ON transaction_items(transaction_id);
+            CREATE TABLE IF NOT EXISTS customer_payments (
+                id          INTEGER PRIMARY KEY,
+                customer_id INTEGER NOT NULL REFERENCES customers(id),
+                amount      INTEGER NOT NULL CHECK (amount > 0),
+                note        TEXT NOT NULL DEFAULT '',
+                created_at  TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_customer_payments_customer
+                ON customer_payments(customer_id, created_at);
+            CREATE TABLE IF NOT EXISTS sales_returns (
+                id             INTEGER PRIMARY KEY,
+                transaction_id INTEGER NOT NULL REFERENCES \"transactions\"(id),
+                amount         INTEGER NOT NULL CHECK (amount >= 0),
+                note           TEXT NOT NULL DEFAULT '',
+                created_at     TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sales_returns_transaction
+                ON sales_returns(transaction_id);
+            CREATE TABLE IF NOT EXISTS sales_return_items (
+                id                  INTEGER PRIMARY KEY,
+                return_id           INTEGER NOT NULL REFERENCES sales_returns(id),
+                transaction_item_id INTEGER NOT NULL REFERENCES transaction_items(id),
+                quantity            INTEGER NOT NULL CHECK (quantity > 0),
+                amount              INTEGER NOT NULL CHECK (amount >= 0)
+            );
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
         )?;
         let has_buy_price = {
             let mut statement = conn.prepare("PRAGMA table_info(transaction_items)")?;
@@ -90,6 +148,73 @@ impl Database {
                 [],
             )?;
         }
+        let has_returned_quantity = {
+            let mut statement = conn.prepare("PRAGMA table_info(transaction_items)")?;
+            let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+            columns
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .iter()
+                .any(|column| column == "returned_quantity")
+        };
+        if !has_returned_quantity {
+            conn.execute(
+                "ALTER TABLE transaction_items
+                 ADD COLUMN returned_quantity INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        let transaction_columns = {
+            let mut statement = conn.prepare("PRAGMA table_info(\"transactions\")")?;
+            let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+            columns.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if !transaction_columns
+            .iter()
+            .any(|column| column == "customer_id")
+        {
+            conn.execute(
+                "ALTER TABLE \"transactions\" ADD COLUMN customer_id INTEGER REFERENCES customers(id)",
+                [],
+            )?;
+        }
+        if !transaction_columns
+            .iter()
+            .any(|column| column == "amount_tendered")
+        {
+            conn.execute(
+                "ALTER TABLE \"transactions\"
+                 ADD COLUMN amount_tendered INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE \"transactions\" SET amount_tendered=paid-change",
+                [],
+            )?;
+        }
+        if !transaction_columns
+            .iter()
+            .any(|column| column == "amount_due")
+        {
+            conn.execute(
+                "ALTER TABLE \"transactions\" ADD COLUMN amount_due INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !transaction_columns
+            .iter()
+            .any(|column| column == "payment_method")
+        {
+            conn.execute(
+                "ALTER TABLE \"transactions\"
+                 ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'cash'",
+                [],
+            )?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transactions_customer_due
+             ON \"transactions\"(customer_id, amount_due, created_at)",
+            [],
+        )?;
         Ok(Self { conn })
     }
 }
@@ -152,5 +277,14 @@ mod tests {
             )
             .expect("migrated cost should exist");
         assert_eq!(cost, 700);
+        let tendered: i64 = db
+            .conn
+            .query_row(
+                "SELECT amount_tendered FROM \"transactions\" WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy tender should be migrated");
+        assert_eq!(tendered, 1_000);
     }
 }

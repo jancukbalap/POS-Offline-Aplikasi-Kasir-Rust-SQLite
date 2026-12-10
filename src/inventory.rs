@@ -4,6 +4,7 @@ use crate::{
     PosError, Result,
     db::Database,
     models::{NewProduct, Product},
+    movements,
 };
 
 fn validate_product(product: &NewProduct) -> Result<()> {
@@ -37,25 +38,51 @@ fn row_to_product(row: &rusqlite::Row<'_>) -> rusqlite::Result<Product> {
 
 pub fn add_product(db: &Database, product: &NewProduct) -> Result<i64> {
     validate_product(product)?;
-    db.conn.execute(
+    let tx = db.conn.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO products (sku, name, category, buy_price, sell_price, stock, min_stock)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
         params![
             product.sku.trim(),
             product.name.trim(),
             product.category.trim(),
             product.buy_price,
             product.sell_price,
-            product.stock,
             product.min_stock
         ],
     )?;
-    Ok(db.conn.last_insert_rowid())
+    let id = tx.last_insert_rowid();
+    if product.stock > 0 {
+        tx.execute(
+            "UPDATE products SET stock=?1 WHERE id=?2",
+            params![product.stock, id],
+        )?;
+        movements::record(
+            &tx,
+            id,
+            "adjustment",
+            product.stock,
+            0,
+            product.stock,
+            "Saldo awal produk",
+        )?;
+    }
+    tx.commit()?;
+    Ok(id)
 }
 
 pub fn update_product(db: &Database, sku: &str, product: &NewProduct) -> Result<()> {
     validate_product(product)?;
-    let updated = db.conn.execute(
+    let tx = db.conn.unchecked_transaction()?;
+    let (id, current_stock) = tx
+        .query_row(
+            "SELECT id, stock FROM products WHERE sku=?1 AND active=1",
+            [sku.trim()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| PosError::ProductNotFound(sku.to_owned()))?;
+    let updated = tx.execute(
         "UPDATE products SET sku=?1, name=?2, category=?3, buy_price=?4,
              sell_price=?5, stock=?6, min_stock=?7
          WHERE sku=?8 AND active=1",
@@ -73,6 +100,22 @@ pub fn update_product(db: &Database, sku: &str, product: &NewProduct) -> Result<
     if updated == 0 {
         return Err(PosError::ProductNotFound(sku.to_owned()));
     }
+    let delta = product
+        .stock
+        .checked_sub(current_stock)
+        .ok_or(PosError::MoneyOverflow)?;
+    if delta != 0 {
+        movements::record(
+            &tx,
+            id,
+            "adjustment",
+            delta,
+            current_stock,
+            product.stock,
+            "Penyesuaian melalui edit produk",
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -123,14 +166,39 @@ pub fn deactivate_product(db: &Database, sku: &str) -> Result<()> {
 }
 
 pub fn adjust_stock(db: &mut Database, sku: &str, change: i64) -> Result<i64> {
+    adjust_stock_with_type(db, sku, change, "adjustment", "")
+}
+
+pub fn adjust_stock_with_type(
+    db: &mut Database,
+    sku: &str,
+    change: i64,
+    movement_type: &str,
+    note: &str,
+) -> Result<i64> {
+    if !matches!(movement_type, "restock" | "adjustment" | "damaged") {
+        return Err(PosError::InvalidInput(
+            "Jenis penyesuaian stok tidak valid".into(),
+        ));
+    }
+    if change == 0 {
+        return Err(PosError::InvalidInput(
+            "Perubahan stok harus lebih dari nol atau kurang dari nol".into(),
+        ));
+    }
+    if (movement_type == "restock" && change < 0) || (movement_type == "damaged" && change > 0) {
+        return Err(PosError::InvalidInput(
+            "Tanda jumlah tidak sesuai dengan jenis mutasi stok".into(),
+        ));
+    }
     let tx = db
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let stock = tx
+    let (product_id, stock) = tx
         .query_row(
-            "SELECT stock FROM products WHERE sku=?1 AND active=1",
+            "SELECT id, stock FROM products WHERE sku=?1 AND active=1",
             [sku.trim()],
-            |row| row.get::<_, i64>(0),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )
         .optional()?
         .ok_or_else(|| PosError::ProductNotFound(sku.to_owned()))?;
@@ -141,6 +209,15 @@ pub fn adjust_stock(db: &mut Database, sku: &str, change: i64) -> Result<i64> {
     tx.execute(
         "UPDATE products SET stock=?1 WHERE sku=?2 AND active=1",
         params![new_stock, sku.trim()],
+    )?;
+    movements::record(
+        &tx,
+        product_id,
+        movement_type,
+        change,
+        stock,
+        new_stock,
+        note,
     )?;
     tx.commit()?;
     Ok(new_stock)
